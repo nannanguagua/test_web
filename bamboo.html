@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Bamboo Fist Gesture</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            touch-action: manipulation;
+            -webkit-user-select: none;
+            user-select: none;
+            -webkit-touch-callout: none;
+        }
+        body, html {
+            width: 100%;
+            height: 100%;
+            background-color: #111;
+            overflow: hidden;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+        #main-canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+        }
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 20px;
+        }
+        .top-bar {
+            display: flex;
+            justify-content: flex-end;
+            pointer-events: auto;
+        }
+        button {
+            background: rgba(0, 0, 0, 0.6);
+            color: white;
+            border: 2px solid rgba(255, 255, 255, 0.8);
+            border-radius: 30px;
+            padding: 12px 24px;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+            backdrop-filter: blur(4px);
+            transition: background 0.2s, transform 0.1s;
+        }
+        button:active {
+            transform: scale(0.95);
+            background: rgba(255, 255, 255, 0.2);
+        }
+        #status-msg {
+            position: absolute;
+            bottom: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(0, 0, 0, 0.7);
+            color: #00ff88;
+            padding: 10px 20px;
+            border-radius: 20px;
+            font-size: 14px;
+            text-align: center;
+            pointer-events: none;
+            transition: opacity 0.3s;
+        }
+        #loading-screen {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: #111;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            z-index: 10;
+        }
+        .spinner {
+            width: 40px;
+            height: 40px;
+            border: 4px solid rgba(255,255,255,0.3);
+            border-top: 4px solid #00ff88;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+    <!-- Load MediaPipe Hands -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <canvas id="main-canvas"></canvas>
+    
+    <div id="ui-layer">
+        <div class="top-bar">
+            <button id="switch-cam-btn">Switch Camera</button>
+        </div>
+        <div id="status-msg">Make a fist to grow bamboo!</div>
+    </div>
+
+    <div id="loading-screen">
+        <div class="spinner"></div>
+        <h2 id="loading-text">Initializing Camera & AI...</h2>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('main-canvas');
+        const ctx = canvas.getContext('2d', { alpha: false });
+        const switchBtn = document.getElementById('switch-cam-btn');
+        const loadingScreen = document.getElementById('loading-screen');
+        const loadingText = document.getElementById('loading-text');
+        const statusMsg = document.getElementById('status-msg');
+
+        let video = document.createElement('video');
+        video.playsInline = true;
+        video.muted = true;
+        video.autoplay = true;
+
+        let currentStream = null;
+        let facingMode = 'user'; // 'user' or 'environment'
+        
+        let hands = null;
+        let trackingReady = false;
+        let lastDetectTime = 0;
+        const DETECT_INTERVAL = 66; // ~15fps for detection
+        
+        let bamboos = [];
+        let lastFistTime = 0;
+        const FIST_COOLDOWN = 1000; // 1 second between new bamboos
+
+        let latestLandmarks = null;
+
+        // Resize handler
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // --- Camera Setup ---
+        function showCameraError(msg) {
+            loadingScreen.innerHTML = `
+                <div style="font-size:3rem;margin-bottom:10px">📷</div>
+                <p style="font-size:1.2rem;font-weight:bold">Camera Error</p>
+                <p style="opacity:0.7;margin-top:10px;text-align:center;max-width:80%">${msg}</p>
+            `;
+        }
+
+        async function startCamera() {
+            if (currentStream) {
+                currentStream.getTracks().forEach(track => track.stop());
+            }
+
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                showCameraError('Camera API not available.');
+                return;
+            }
+
+            try {
+                loadingText.innerText = "Starting Camera...";
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { 
+                        width: { ideal: 1280 }, 
+                        height: { ideal: 720 }, 
+                        facingMode: facingMode 
+                    }
+                });
+                currentStream = stream;
+                video.srcObject = stream;
+                
+                await new Promise((resolve) => {
+                    video.onloadedmetadata = () => {
+                        resolve();
+                    };
+                });
+                await video.play();
+                
+                if (!trackingReady) {
+                    initHandTracking();
+                }
+            } catch (e) {
+                showCameraError(e.message || 'Please allow camera access.');
+            }
+        }
+
+        switchBtn.addEventListener('click', () => {
+            facingMode = facingMode === 'user' ? 'environment' : 'user';
+            startCamera();
+        });
+
+        switchBtn.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            facingMode = facingMode === 'user' ? 'environment' : 'user';
+            startCamera();
+        }, { passive: false });
+
+        // --- Hand Tracking Setup ---
+        async function initHandTracking() {
+            try {
+                loadingText.innerText = "Loading AI Models...";
+                hands = new Hands({
+                    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+                });
+                
+                hands.setOptions({
+                    maxNumHands: 2,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.6,
+                    minTrackingConfidence: 0.6
+                });
+                
+                hands.onResults(onResults);
+                await hands.initialize();
+                
+                trackingReady = true;
+                loadingScreen.style.display = 'none';
+                requestAnimationFrame(renderLoop);
+            } catch (e) {
+                showCameraError("Failed to load AI models.");
+                console.error(e);
+            }
+        }
+
+        function onResults(results) {
+            latestLandmarks = results.multiHandLandmarks;
+            
+            if (latestLandmarks && latestLandmarks.length > 0) {
+                checkFistGesture(latestLandmarks);
+            }
+        }
+
+        function checkFistGesture(multiHandLandmarks) {
+            const now = Date.now();
+            if (now - lastFistTime < FIST_COOLDOWN) return;
+
+            for (const landmarks of multiHandLandmarks) {
+                // Heuristic for fist: check if fingertips are closer to wrist than MCP joints
+                const wrist = landmarks[0];
+                const fingerTips = [8, 12, 16, 20]; // Index, Middle, Ring, Pinky tips
+                const fingerMCPs = [5, 9, 13, 17];  // Corresponding base knuckles
+
+                let curledFingers = 0;
+
+                for (let i = 0; i < 4; i++) {
+                    const tip = landmarks[fingerTips[i]];
+                    const mcp = landmarks[fingerMCPs[i]];
+                    
+                    const distTipToWrist = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+                    const distMcpToWrist = Math.hypot(mcp.x - wrist.x, mcp.y - wrist.y);
+
+                    // If tip is closer to wrist than the knuckle, it's curled
+                    if (distTipToWrist < distMcpToWrist * 1.2) {
+                        curledFingers++;
+                    }
+                }
+
+                if (curledFingers >= 3) { // Allow one finger to be slightly off
+                    // Calculate center of fist (roughly around middle finger MCP)
+                    const centerMcp = landmarks[9];
+                    
+                    // Map normalized coordinates to canvas coordinates
+                    let spawnX = centerMcp.x * canvas.width;
+                    let spawnY = centerMcp.y * canvas.height;
+
+                    // Adjust for mirroring if front camera
+                    if (facingMode === 'user') {
+                        spawnX = canvas.width - spawnX;
+                    }
+
+                    spawnBamboo(spawnX, spawnY);
+                    lastFistTime = now;
+                    
+                    statusMsg.innerText = "Bamboo Planted!";
+                    statusMsg.style.color = "#aaffaa";
+                    setTimeout(() => {
+                        statusMsg.innerText = "Make a fist to grow bamboo!";
+                        statusMsg.style.color = "#00ff88";
+                    }, 2000);
+                    
+                    break; // Only spawn one per detection frame
+                }
+            }
+        }
+
+        // --- Bamboo Animation System ---
+        class Bamboo {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+                this.segments = [];
+                this.maxSegments = 6 + Math.floor(Math.random() * 5);
+                this.segmentHeight = 30 + Math.random() * 20;
+                this.width = 12 + Math.random() * 8;
+                this.currentHeight = 0;
+                this.growthRate = 2 + Math.random() * 2;
+                this.swayOffset = Math.random() * Math.PI * 2;
+                this.colorBase = `rgb(${20 + Math.random()*30}, ${120 + Math.random()*60}, ${40 + Math.random()*30})`;
+                this.colorHighlight = `rgb(${40 + Math.random()*30}, ${160 + Math.random()*60}, ${60 + Math.random()*30})`;
+                this.leaves = [];
+            }
+
+            update() {
+                if (this.segments.length < this.maxSegments) {
+                    this.currentHeight += this.growthRate;
+                    
+                    if (this.currentHeight >= this.segmentHeight) {
+                        // Add a segment
+                        this.segments.push({
+                            height: this.segmentHeight,
+                            angle: (Math.random() - 0.5) * 0.1 // slight bend
+                        });
+                        this.currentHeight = 0;
+                        
+                        // Add leaves at joint
+                        if (this.segments.length > 1 && Math.random() > 0.3) {
+                            this.leaves.push({
+                                segmentIndex: this.segments.length - 1,
+                                side: Math.random() > 0.5 ? 1 : -1,
+                                size: 0,
+                                maxSize: 20 + Math.random() * 20,
+                                angle: (Math.random() * 0.5 + 0.2) * (Math.random() > 0.5 ? 1 : -1)
+                            });
+                        }
+                    }
+                }
+
+                // Grow leaves
+                for (let leaf of this.leaves) {
+                    if (leaf.size < leaf.maxSize) {
+                        leaf.size += 1;
+                    }
+                }
+            }
+
+            draw(ctx, time) {
+                ctx.save();
+                ctx.translate(this.x, this.y);
+                
+                // Base sway
+                const sway = Math.sin(time * 0.002 + this.swayOffset) * 0.05;
+                
+                let currentY = 0;
+                
+                for (let i = 0; i < this.segments.length; i++) {
+                    const seg = this.segments[i];
+                    ctx.rotate(seg.angle + sway * (i/this.maxSegments));
+                    
+                    this.drawSegment(ctx, seg.height, this.width * (1 - i*0.05));
+                    
+                    // Draw leaves for this segment
+                    for (let leaf of this.leaves) {
+                        if (leaf.segmentIndex === i) {
+                            this.drawLeaf(ctx, currentY - seg.height, leaf);
+                        }
+                    }
+                    
+                    ctx.translate(0, -seg.height);
+                    currentY -= seg.height;
+                    
+                    // Draw joint line
+                    ctx.fillStyle = 'rgba(0,50,0,0.5)';
+                    ctx.fillRect(-this.width/2 - 2, 0, this.width + 4, 3);
+                }
+
+                // Draw growing segment
+                if (this.segments.length < this.maxSegments && this.currentHeight > 0) {
+                    ctx.rotate(sway);
+                    this.drawSegment(ctx, this.currentHeight, this.width * (1 - this.segments.length*0.05));
+                }
+
+                ctx.restore();
+            }
+
+            drawSegment(ctx, h, w) {
+                // Main body
+                ctx.fillStyle = this.colorBase;
+                ctx.fillRect(-w/2, -h, w, h);
+                
+                // Highlight
+                ctx.fillStyle = this.colorHighlight;
+                ctx.fillRect(-w/2 + 2, -h, w/3, h);
+            }
+
+            drawLeaf(ctx, y, leaf) {
+                ctx.save();
+                ctx.translate(0, 0); // relative to joint
+                ctx.rotate(leaf.angle);
+                
+                ctx.fillStyle = this.colorHighlight;
+                ctx.beginPath();
+                // Simple leaf shape
+                ctx.moveTo(0, 0);
+                ctx.quadraticCurveTo(leaf.size/2, -leaf.size/4, leaf.size, 0);
+                ctx.quadraticCurveTo(leaf.size/2, leaf.size/4, 0, 0);
+                ctx.fill();
+                
+                ctx.restore();
+            }
+        }
+
+        function spawnBamboo(x, y) {
+            bamboos.push(new Bamboo(x, y));
+            // Limit max bamboos to keep performance good
+            if (bamboos.length > 15) {
+                bamboos.shift();
+            }
+        }
+
+        // --- Main Render Loop ---
+        function renderLoop(timestamp) {
+            if (!video.videoWidth) {
+                requestAnimationFrame(renderLoop);
+                return;
+            }
+
+            // 1. Send frame to MediaPipe (Throttled)
+            if (timestamp - lastDetectTime > DETECT_INTERVAL) {
+                if (hands) {
+                    try {
+                        hands.send({image: video});
+                    } catch(e) {
+                        console.warn("Hand tracking frame drop", e);
+                    }
+                }
+                lastDetectTime = timestamp;
+            }
+
+            // 2. Draw Video Background
+            ctx.save();
+            // Cover mode calculation
+            const vRatio = video.videoWidth / video.videoHeight;
+            const cRatio = canvas.width / canvas.height;
+            let drawWidth, drawHeight, offsetX, offsetY;
+
+            if (cRatio > vRatio) {
+                drawWidth = canvas.width;
+                drawHeight = canvas.width / vRatio;
+                offsetX = 0;
+                offsetY = (canvas.height - drawHeight) / 2;
+            } else {
+                drawWidth = canvas.height * vRatio;
+                drawHeight = canvas.height;
+                offsetX = (canvas.width - drawWidth) / 2;
+                offsetY = 0;
+            }
+
+            if (facingMode === 'user') {
+                ctx.translate(canvas.width, 0);
+                ctx.scale(-1, 1);
+            }
+            
+            ctx.drawImage(video, offsetX, offsetY, drawWidth, drawHeight);
+            ctx.restore();
+
+            // 3. Update and Draw Bamboos
+            for (let i = 0; i < bamboos.length; i++) {
+                bamboos[i].update();
+                bamboos[i].draw(ctx, timestamp);
+            }
+
+            // 4. Optional: Draw subtle hand tracking debug (dots on knuckles)
+            // Uncomment to see tracking points
+            /*
+            if (latestLandmarks) {
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+                for (const landmarks of latestLandmarks) {
+                    for (let i=0; i<landmarks.length; i+=4) { // Draw fewer dots for perf
+                        let x = landmarks[i].x * canvas.width;
+                        let y = landmarks[i].y * canvas.height;
+                        if (facingMode === 'user') x = canvas.width - x;
+                        ctx.beginPath();
+                        ctx.arc(x, y, 3, 0, Math.PI*2);
+                        ctx.fill();
+                    }
+                }
+            }
+            */
+
+            requestAnimationFrame(renderLoop);
+        }
+
+        // Start
+        startCamera();
+
+    </script>
+</body>
+</html>
